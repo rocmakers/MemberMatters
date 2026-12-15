@@ -133,6 +133,51 @@ You can also trigger common events like `invoice.paid` using the CLI like this:
 stripe trigger invoice.paid
 ```
 
+## Legacy email collision approvals
+
+The legacy sync reports shared selected email addresses for review. A decision
+identifies the legacy member who keeps the real address and records all members
+in that collision. The other members receive synthetic addresses, subject to
+the existing rule that an existing real address is never replaced with a
+synthetic one.
+
+After setting the legacy database connection environment variables, preview a
+decision with the actual shared address and approved owner:
+
+```bash
+python3 manage.py legacy_email_approve \
+  --email shared@example.com --owner-member-id 123
+```
+
+Review the listed legacy MemberIDs. Add `--apply` only after review to save the
+decision in the MemberMatters database. The legacy database is only read.
+Repeat for each collision, then run `python3 manage.py legacy_sync --dry-run`
+and review its report. When a collision is unresolved or an approval is stale,
+the dry-run reports email issues without planning other changes, and `--apply`
+stops before writing anything, including when `--member` or `--only` is used.
+If the set of members sharing an address changes, review
+and approve the updated collision again. If the address is no longer shared,
+preview removal of the obsolete approval with:
+
+```bash
+python3 manage.py legacy_email_approve --email shared@example.com --remove
+```
+
+Add `--apply` to remove it. Reports may contain personal data; store them
+securely, preferably outside the repository. Git and Docker ignore rules cover
+the default report paths, but not every possible custom filename or location.
+
+## Legacy fob reconciliation
+
+The scheduled reconciliation reads `access_fobs` from the legacy membership
+database, not the separate legacy door-access database. One nonblank fob that
+fits the RFID field and is not assigned to another member can replace an
+existing fob. Missing or blank fobs do not clear existing values. Multiple
+source fobs, overlong values, and ownership conflicts are reported for review
+and leave the existing value unchanged. These checks do not prove that a
+physical fob works. The separate door-access CSV importer is not part of this
+reconciliation. No schedule is configured by this change.
+
 ## Linter
 
 As explained below, this projects uses a linter (called "Black") to fix common errors, and to enforce consistent code style/standards.

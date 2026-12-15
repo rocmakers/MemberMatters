@@ -164,6 +164,7 @@ class User(ExportModelOperationsMixin("user"), AbstractBaseUser, PermissionsMixi
     )
     id = models.AutoField(primary_key=True)
     email_verified = models.BooleanField(default=True)
+    email_is_synthetic = models.BooleanField(default=False)
     password_reset_key = models.UUIDField(default=None, blank=True, null=True)
     password_reset_expire = models.DateTimeField(default=None, blank=True, null=True)
     staff = models.BooleanField(default=False)  # an admin user for the portal
@@ -173,6 +174,16 @@ class User(ExportModelOperationsMixin("user"), AbstractBaseUser, PermissionsMixi
     REQUIRED_FIELDS = []  # Email & Password are required by default.
 
     objects = UserManager()
+
+    def set_email(self, value):
+        email = (value or "").strip()
+        if (
+            self.email != email
+            and self.email_is_synthetic
+            and "-emailexception-" not in email.lower()
+        ):
+            self.email_is_synthetic = False
+        self.email = email
 
     def __str__(self):
         try:
@@ -202,6 +213,8 @@ class User(ExportModelOperationsMixin("user"), AbstractBaseUser, PermissionsMixi
         ).save()
 
     def __send_email(self, subject, template_vars, template_name=None):
+        if self.email_is_synthetic:
+            return False
         return send_single_email(
             to_email=self.email,
             subject=subject,
@@ -298,11 +311,23 @@ class User(ExportModelOperationsMixin("user"), AbstractBaseUser, PermissionsMixi
         return True
 
 
+class LegacyEmailDecision(models.Model):
+    """Reviewed owner and participants for a legacy shared email address."""
+
+    email = models.EmailField(max_length=255, unique=True)
+    owner_member_id = models.PositiveBigIntegerField()
+    member_ids = models.JSONField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+
 class BillingGroup(ExportModelOperationsMixin("billing-group"), models.Model):
     """A billing group where one primary member pays for additional members via addon charges."""
 
     id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=255)
+    legacy_house_id = models.PositiveBigIntegerField(
+        null=True, blank=True, unique=True, db_index=True
+    )
     primary_member = models.OneToOneField(
         "Profile",
         on_delete=models.SET_NULL,
@@ -447,6 +472,9 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
         ]
 
     id = models.AutoField(primary_key=True)
+    legacy_member_id = models.PositiveBigIntegerField(
+        null=True, blank=True, unique=True, db_index=True
+    )
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="profile"
     )
@@ -538,6 +566,7 @@ class Profile(ExportModelOperationsMixin("profile"), models.Model):
     suffix = models.CharField(max_length=45, blank=True, default="")
     birthdate = models.DateField(null=True, blank=True)
     notes = models.TextField(blank=True, default="")
+    legacy_notes = models.TextField(blank=True, default="")
     additional_contacts = models.TextField(blank=True, default="")
 
     # Address fields

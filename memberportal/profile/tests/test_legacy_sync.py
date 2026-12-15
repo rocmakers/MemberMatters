@@ -1,0 +1,645 @@
+import json
+import copy
+from datetime import date
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.test import TestCase
+from django.utils import timezone
+
+from profile.models import BillingGroup, Profile
+from services.legacy_sync.mapping import resolve_emails, synthetic_email
+from services.legacy_sync.source import LegacySnapshot
+from services.legacy_sync.sync import reconcile_legacy_members
+
+
+User = get_user_model()
+
+
+def member(member_id=1, house_id=10, status=6, **overrides):
+    row = {
+        "MemberID": member_id,
+        "HouseID": house_id,
+        "FirstName": "Test",
+        "LastName": "Member",
+        "Suffix": "",
+        "Birthdate": date(1990, 1, 1),
+        "Notes": "legacy note",
+        "InitialJoinDate": date(2020, 1, 2),
+        "DisplayName": f"Member, Test {member_id}",
+        "MembersStatus": status,
+        "Organization": "Rocmakers",
+        "AddressLine1": "1 Main St",
+        "AddressLine2": "",
+        "City": "Rochester",
+        "AddrState": "New York",
+        "Country": "US",
+        "PostalCode": "14604",
+    }
+    row.update(overrides)
+    return row
+
+
+def snapshot(members, emails=None, phones=None, fobs=None):
+    emails = emails or {}
+    phones = phones or {}
+    fobs = fobs or {}
+    households = {}
+    for row in members:
+        households.setdefault(row["HouseID"], []).append(row["MemberID"])
+    return LegacySnapshot(
+        members=copy.deepcopy(members),
+        households=households,
+        emails=copy.deepcopy(emails),
+        phones=copy.deepcopy(phones),
+        fobs=copy.deepcopy(fobs),
+    )
+
+
+def create_profile(email, legacy_member_id=None, **profile_values):
+    user = User.objects.create_user(email=email, password=None)
+    user.email_is_synthetic = profile_values.pop("email_is_synthetic", False)
+    user.save(update_fields=["email_is_synthetic"])
+    defaults = {
+        "first_name": "Existing",
+        "last_name": "Member",
+        "screen_name": "Existing",
+    }
+    defaults.update(profile_values)
+    profile = Profile.objects.create(
+        user=user,
+        legacy_member_id=legacy_member_id,
+        digital_id_token_expire=timezone.now(),
+        **defaults,
+    )
+    return profile
+
+
+class LegacyEmailMappingTests(TestCase):
+    def test_uses_primary_email_before_lower_sorted_email(self):
+        rows = [
+            {
+                "MemberID": 1,
+                "Email": "z@example.com",
+                "Primary": 0,
+            },
+            {
+                "MemberID": 1,
+                "Email": "a@example.com",
+                "Primary": 1,
+            },
+        ]
+
+        selected, candidates, synthetic, warnings = resolve_emails(
+            [member()], {1: rows}
+        )
+
+        self.assertEqual(selected[1], "a@example.com")
+        self.assertEqual(candidates[1], ["z@example.com", "a@example.com"])
+        self.assertNotIn(1, synthetic)
+        self.assertEqual(warnings, [])
+
+    def test_uses_first_email_when_multiple_non_primary(self):
+        rows = [
+            {"Email": "z@example.com", "Primary": 0},
+            {"Email": "a@example.com", "Primary": 0},
+        ]
+
+        selected, _candidates, synthetic, warnings = resolve_emails(
+            [member()], {1: rows}
+        )
+
+        self.assertEqual(selected[1], "a@example.com")
+        self.assertNotIn(1, synthetic)
+        self.assertEqual(warnings[0]["code"], "multiple_email_candidates")
+
+    def test_generates_stable_synthetic_email_from_legacy_id(self):
+        row = member(2356, FirstName="City", LastName="News")
+
+        self.assertEqual(
+            synthetic_email(row),
+            "city-news-emailexception-2356@rocmakers.org",
+        )
+
+    def test_duplicate_email_uses_approved_owner_then_synthetic(self):
+        members = [
+            member(10, FirstName="Alex", LastName="Example"),
+            member(11, FirstName="Taylor", LastName="Example"),
+        ]
+        emails = {
+            10: [
+                {
+                    "Email": "alex@example.com",
+                    "Primary": 1,
+                }
+            ],
+            11: [
+                {
+                    "Email": "alex@example.com",
+                    "Primary": 1,
+                }
+            ],
+        }
+
+        selected, _candidates, synthetic, warnings = resolve_emails(
+            members,
+            emails,
+            {"alex@example.com": {"owner_member_id": 10, "member_ids": [10, 11]}},
+        )
+
+        self.assertEqual(selected[10], "alex@example.com")
+        self.assertIn(11, synthetic)
+        self.assertTrue(selected[11].endswith("-11@rocmakers.org"))
+        self.assertTrue(
+            any(
+                issue["code"] == "duplicate_email_synthetic_fallback"
+                for issue in warnings
+            )
+        )
+
+
+class LegacySyncMemberTests(TestCase):
+    def test_dry_run_does_not_write(self):
+        source = snapshot(
+            [member()],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "member@example.com",
+                        "Primary": 1,
+                    }
+                ]
+            },
+        )
+
+        with patch("services.legacy_sync.sync.fetch_snapshot", return_value=source):
+            report = reconcile_legacy_members(dry_run=True)
+
+        self.assertEqual(User.objects.count(), 0)
+        self.assertEqual(report["counts"]["member_created"], 1)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_dry_run_simulates_existing_identity_link(self, fetch_snapshot):
+        profile = create_profile("member@example.com")
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "member@example.com",
+                        "Primary": 1,
+                    }
+                ]
+            },
+        )
+
+        report = reconcile_legacy_members(dry_run=True)
+
+        profile.refresh_from_db()
+        self.assertIsNone(profile.legacy_member_id)
+        self.assertEqual(report["counts"]["member_identity_linked"], 1)
+        self.assertNotIn("member_created", report["counts"])
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_household_only_dry_run_uses_planned_identity_link(self, fetch_snapshot):
+        first = create_profile("one@example.com")
+        second = create_profile("two@example.com")
+        fetch_snapshot.return_value = snapshot(
+            [member(1), member(2)],
+            emails={
+                1: [{"MemberID": 1, "Email": "one@example.com", "Primary": 1}],
+                2: [{"MemberID": 2, "Email": "two@example.com", "Primary": 1}],
+            },
+        )
+
+        report = reconcile_legacy_members(
+            dry_run=True,
+            only=["households"],
+        )
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertIsNone(first.legacy_member_id)
+        self.assertIsNone(second.legacy_member_id)
+        self.assertEqual(report["counts"]["household_created"], 1)
+        self.assertEqual(report["counts"]["household_primary_changed"], 1)
+        self.assertEqual(report["counts"]["household_member_added"], 2)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_management_command_defaults_to_dry_run(self, fetch_snapshot):
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "member@example.com",
+                        "Primary": 1,
+                    }
+                ]
+            },
+        )
+
+        from io import StringIO
+
+        output = StringIO()
+        call_command("legacy_sync", stdout=output)
+
+        self.assertTrue(json.loads(output.getvalue().split("\n", 1)[1])["dry_run"])
+        self.assertEqual(User.objects.count(), 0)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_apply_then_repeat_is_idempotent(self, fetch_snapshot):
+        fetch_snapshot.return_value = snapshot(
+            [member(1), member(2)],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "one@example.com",
+                        "Primary": 1,
+                    }
+                ],
+                2: [
+                    {
+                        "MemberID": 2,
+                        "Email": "two@example.com",
+                        "Primary": 1,
+                    }
+                ],
+            },
+        )
+
+        first = reconcile_legacy_members(dry_run=False)
+        second = reconcile_legacy_members(dry_run=False)
+
+        self.assertEqual(first["counts"]["member_created"], 2)
+        self.assertEqual(first["counts"]["household_created"], 1)
+        self.assertEqual(second["counts"].get("member_created", 0), 0)
+        self.assertEqual(second["counts"].get("member_updated", 0), 0)
+        self.assertEqual(second["counts"].get("household_created", 0), 0)
+        self.assertEqual(second["counts"].get("household_primary_changed", 0), 0)
+        self.assertEqual(User.objects.count(), 2)
+        group = BillingGroup.objects.get(legacy_house_id=10)
+        self.assertEqual(group.name, "Member Household · 10")
+        self.assertEqual(group.members.count(), 2)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_missing_email_creates_synthetic_user(self, fetch_snapshot):
+        fetch_snapshot.return_value = snapshot(
+            [member(2356, FirstName="City", LastName="News")]
+        )
+
+        reconcile_legacy_members(dry_run=False)
+
+        user = User.objects.get()
+        self.assertEqual(
+            user.email,
+            "city-news-emailexception-2356@rocmakers.org",
+        )
+        self.assertTrue(user.email_is_synthetic)
+        self.assertFalse(user.has_usable_password())
+        self.assertEqual(user.profile.legacy_member_id, 2356)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_real_existing_email_not_replaced_by_synthetic(self, fetch_snapshot):
+        profile = create_profile(
+            "preserved@example.com",
+            legacy_member_id=77,
+        )
+        fetch_snapshot.return_value = snapshot([member(77)])
+
+        report = reconcile_legacy_members(dry_run=False)
+
+        profile.user.refresh_from_db()
+        self.assertEqual(profile.user.email, "preserved@example.com")
+        self.assertFalse(profile.user.email_is_synthetic)
+        self.assertTrue(
+            any(
+                issue["code"] == "synthetic_email_not_applied"
+                for issue in report["issues"]
+            )
+        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_ambiguous_rfid_preserves_existing_card(self, fetch_snapshot):
+        profile = create_profile(
+            "member@example.com",
+            legacy_member_id=1,
+            rfid="known-card",
+        )
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "member@example.com",
+                        "Primary": 1,
+                    }
+                ]
+            },
+            fobs={
+                1: [
+                    {"FobScanID": "card-a", "FobLabel": "A"},
+                    {"FobScanID": "card-b", "FobLabel": "B"},
+                ]
+            },
+        )
+
+        report = reconcile_legacy_members(dry_run=False)
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.rfid, "known-card")
+        self.assertTrue(
+            any(issue["code"] == "multiple_fobs" for issue in report["issues"])
+        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_missing_or_invalid_fob_preserves_existing_in_every_sync_mode(
+        self, fetch_snapshot
+    ):
+        profile = create_profile(
+            "member@example.com", legacy_member_id=1, rfid="known-card"
+        )
+        for rows, issue_code in (
+            ([], None),
+            ([{"FobScanID": None}], "invalid_fob"),
+            ([{"FobScanID": "  "}], "invalid_fob"),
+            ([{"FobScanID": "x" * 21}], "rfid_too_long"),
+        ):
+            for only in (None, ["fobs"]):
+                with self.subTest(rows=rows, only=only):
+                    fetch_snapshot.return_value = snapshot(
+                        [member()],
+                        emails={1: [{"Email": "member@example.com", "Primary": 1}]},
+                        fobs={1: rows},
+                    )
+                    report = reconcile_legacy_members(dry_run=False, only=only)
+                    profile.refresh_from_db()
+                    self.assertEqual(profile.rfid, "known-card")
+                    if issue_code:
+                        self.assertTrue(
+                            any(i["code"] == issue_code for i in report["issues"])
+                        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_valid_intermediary_fob_replaces_existing_and_repeats_safely(
+        self, fetch_snapshot
+    ):
+        profile = create_profile(
+            "member@example.com", legacy_member_id=1, rfid="old-card"
+        )
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={1: [{"Email": "member@example.com", "Primary": 1}]},
+            fobs={1: [{"FobScanID": " new-card "}]},
+        )
+
+        reconcile_legacy_members(dry_run=False, only=["fobs"])
+        profile.refresh_from_db()
+        self.assertEqual(profile.rfid, "new-card")
+        report = reconcile_legacy_members(dry_run=False, only=["fobs"])
+        self.assertEqual(report["counts"].get("member_updated", 0), 0)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_fob_owned_by_another_member_is_not_reassigned(self, fetch_snapshot):
+        profile = create_profile(
+            "member@example.com", legacy_member_id=1, rfid="known-card"
+        )
+        create_profile("other@example.com", legacy_member_id=2, rfid="other-card")
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={1: [{"Email": "member@example.com", "Primary": 1}]},
+            fobs={1: [{"FobScanID": "other-card"}]},
+        )
+
+        report = reconcile_legacy_members(dry_run=False, only=["fobs"])
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.rfid, "known-card")
+        self.assertTrue(
+            any(i["code"] == "rfid_owned_by_other_member" for i in report["issues"])
+        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_real_email_replaces_synthetic_email(self, fetch_snapshot):
+        profile = create_profile(
+            "test-member-emailexception-1@rocmakers.org",
+            legacy_member_id=1,
+            email_is_synthetic=True,
+        )
+        fetch_snapshot.return_value = snapshot(
+            [member()],
+            emails={
+                1: [
+                    {
+                        "MemberID": 1,
+                        "Email": "real@example.com",
+                        "Primary": 1,
+                    }
+                ]
+            },
+        )
+
+        reconcile_legacy_members(dry_run=False)
+
+        profile.user.refresh_from_db()
+        self.assertEqual(profile.user.email, "real@example.com")
+        self.assertFalse(profile.user.email_is_synthetic)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_conflicting_real_email_does_not_clear_synthetic_marker(
+        self, fetch_snapshot
+    ):
+        profile = create_profile(
+            "test-member-emailexception-1@rocmakers.org",
+            legacy_member_id=1,
+            email_is_synthetic=True,
+        )
+        create_profile("real@example.com", legacy_member_id=2)
+        fetch_snapshot.return_value = snapshot(
+            [member(1)],
+            emails={1: [{"Email": "real@example.com", "Primary": 1}]},
+        )
+
+        report = reconcile_legacy_members(dry_run=False)
+
+        profile.user.refresh_from_db()
+        self.assertTrue(profile.user.email_is_synthetic)
+        self.assertEqual(
+            profile.user.email, "test-member-emailexception-1@rocmakers.org"
+        )
+        self.assertTrue(
+            any(
+                issue["code"] == "email_owned_by_other_member"
+                for issue in report["issues"]
+            )
+        )
+
+    @patch("profile.models.send_single_email")
+    def test_synthetic_email_suppresses_outbound_member_email(self, send_single_email):
+        user = User.objects.create_user(
+            email="person-emailexception-1@rocmakers.org",
+            password=None,
+        )
+        user.email_is_synthetic = True
+        user.save(update_fields=["email_is_synthetic"])
+
+        self.assertFalse(user.email_notification("Subject", "Message"))
+        send_single_email.assert_not_called()
+
+    def test_replacing_synthetic_email_clears_marker(self):
+        user = User.objects.create_user(
+            email="person-emailexception-1@rocmakers.org",
+            password=None,
+        )
+        user.email_is_synthetic = True
+
+        user.set_email("person@example.com")
+        user.save(update_fields=["email", "email_is_synthetic"])
+
+        self.assertFalse(user.email_is_synthetic)
+
+
+class LegacySyncHouseholdTests(TestCase):
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_member_moves_between_households(self, fetch_snapshot):
+        first_source = snapshot(
+            [
+                member(1, house_id=10),
+                member(2, house_id=10),
+                member(3, house_id=20),
+                member(4, house_id=20),
+            ],
+            emails={
+                value: [
+                    {
+                        "MemberID": value,
+                        "Email": f"member-{value}@example.com",
+                        "Primary": 1,
+                    }
+                ]
+                for value in (1, 2, 3, 4)
+            },
+        )
+        fetch_snapshot.return_value = first_source
+        reconcile_legacy_members(dry_run=False)
+
+        moved_members = copy.deepcopy(first_source.members)
+        moved_members[1]["HouseID"] = 20
+        moved_source = LegacySnapshot(
+            members=moved_members,
+            households={10: [1], 20: [2, 3, 4]},
+            emails=copy.deepcopy(first_source.emails),
+            phones=copy.deepcopy(first_source.phones),
+            fobs=copy.deepcopy(first_source.fobs),
+        )
+        fetch_snapshot.return_value = moved_source
+
+        report = reconcile_legacy_members(dry_run=False)
+
+        moved = Profile.objects.get(legacy_member_id=2)
+        self.assertEqual(moved.billing_group.legacy_house_id, 20)
+        self.assertEqual(report["counts"]["household_member_removed"], 1)
+        self.assertEqual(report["counts"]["household_member_moved"], 1)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_missing_source_member_is_reported_not_deactivated(self, fetch_snapshot):
+        profile = create_profile(
+            "existing@example.com",
+            legacy_member_id=99,
+            state="active",
+        )
+        fetch_snapshot.return_value = snapshot([])
+
+        report = reconcile_legacy_members(dry_run=False)
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.state, "active")
+        self.assertTrue(
+            any(issue["code"] == "missing_from_source" for issue in report["issues"])
+        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_household_primary_swap_is_atomic(self, fetch_snapshot):
+        initial = snapshot(
+            [
+                member(1, house_id=10, status=6),
+                member(2, house_id=10, status=7),
+                member(3, house_id=20, status=6),
+                member(4, house_id=20, status=7),
+            ],
+            emails={
+                member_id: [
+                    {
+                        "MemberID": member_id,
+                        "Email": f"member-{member_id}@example.com",
+                        "Primary": 1,
+                    }
+                ]
+                for member_id in (1, 2, 3, 4)
+            },
+        )
+        fetch_snapshot.return_value = initial
+        reconcile_legacy_members(dry_run=False)
+
+        swap = snapshot(
+            [
+                member(1, house_id=20, status=7),
+                member(2, house_id=10, status=6),
+                member(3, house_id=10, status=7),
+                member(4, house_id=20, status=6),
+            ],
+            emails=initial.emails,
+        )
+        fetch_snapshot.return_value = swap
+
+        reconcile_legacy_members(dry_run=False)
+
+        group_10 = BillingGroup.objects.get(legacy_house_id=10)
+        group_20 = BillingGroup.objects.get(legacy_house_id=20)
+        self.assertEqual(group_10.primary_member.legacy_member_id, 2)
+        self.assertEqual(group_20.primary_member.legacy_member_id, 4)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_primary_cleared_when_source_household_shrinks(self, fetch_snapshot):
+        initial = snapshot(
+            [
+                member(1, house_id=10, status=7),
+                member(2, house_id=10, status=7),
+                member(3, house_id=20, status=6),
+                member(4, house_id=20, status=6),
+            ],
+            emails={
+                member_id: [
+                    {
+                        "MemberID": member_id,
+                        "Email": f"member-{member_id}@example.com",
+                        "Primary": 1,
+                    }
+                ]
+                for member_id in (1, 2, 3, 4)
+            },
+        )
+        fetch_snapshot.return_value = initial
+        reconcile_legacy_members(dry_run=False)
+
+        changed = snapshot(
+            [
+                member(1, house_id=10, status=6),
+                member(2, house_id=10, status=7),
+                member(3, house_id=10, status=7),
+                member(4, house_id=20, status=6),
+            ],
+            emails=initial.emails,
+        )
+        fetch_snapshot.return_value = changed
+
+        reconcile_legacy_members(dry_run=False)
+
+        group_10 = BillingGroup.objects.get(legacy_house_id=10)
+        self.assertEqual(group_10.primary_member.legacy_member_id, 1)
