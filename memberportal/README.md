@@ -178,6 +178,11 @@ and leave the existing value unchanged. These checks do not prove that a
 physical fob works. The separate door-access CSV importer is not part of this
 reconciliation. No schedule is configured by this change.
 
+The separate legacy door-access CSV importer writes `fobs_multiple.csv` for
+members matched to multiple distinct fobs. It includes each candidate's
+validity dates and skips those members even with `--apply`; dates do not prove
+which fob is current. Review all reports securely before applying changes.
+
 ## Linter
 
 As explained below, this projects uses a linter (called "Black") to fix common errors, and to enforce consistent code style/standards.
