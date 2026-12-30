@@ -20,6 +20,12 @@ class Command(BaseCommand):
             help="Apply changes. This is explicit when dry-run is not set.",
         )
         parser.add_argument(
+            "--overwrite",
+            action="store_true",
+            help="Also update existing members to match the legacy data. "
+            "By default only new members are added.",
+        )
+        parser.add_argument(
             "--backfill-ids",
             action="store_true",
             help="Only link existing MemberMatters rows to legacy IDs.",
@@ -28,12 +34,12 @@ class Command(BaseCommand):
             "--only",
             action="append",
             choices=("members", "households", "fobs"),
-            help="Limit reconciliation phase. May be repeated.",
+            help="Limit reconciliation phase. May be repeated. Requires --overwrite.",
         )
         parser.add_argument(
             "--member",
             type=int,
-            help="Reconcile one legacy MemberID.",
+            help="Reconcile one legacy MemberID. Requires --overwrite.",
         )
 
     def handle(self, *args, **options):
@@ -52,6 +58,7 @@ class Command(BaseCommand):
                 backfill_ids=options["backfill_ids"],
                 only=options["only"],
                 member_id=options["member"],
+                new_only=not options["overwrite"],
             )
         except (LegacySyncError, RuntimeError) as exc:
             raise CommandError(str(exc)) from exc

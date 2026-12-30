@@ -133,6 +133,27 @@ You can also trigger common events like `invoice.paid` using the CLI like this:
 stripe trigger invoice.paid
 ```
 
+## Legacy sync
+
+`python3 manage.py legacy_sync` is a dry-run unless `--apply` is given. By
+default it only adds members who are not yet in MemberMatters, and never changes
+an existing member's details, state, fob, or household. An unlinked account with
+a matching email only has its legacy MemberID recorded.
+
+- A new member joins their existing legacy household group without changing its
+  primary. A group is created when everyone in the household is new.
+  `household_needs_review` means a group would have to include existing members,
+  so set it up by hand. It is reported only on the run that creates the member,
+  so keep the reports.
+- An existing account under a different email is not recognized. Check the
+  `member_created` entries in the dry-run for duplicates before applying.
+- Later changes in the legacy system, including lapses and lost fobs, must be
+  entered in MemberMatters by hand.
+
+`--overwrite` restores full reconciliation, which replaces MemberMatters values
+with legacy values. `--only` and `--member` require it. The fob reconciliation
+rules below describe this mode for existing members.
+
 ## Legacy email collision approvals
 
 The legacy sync reports shared selected email addresses for review. A decision

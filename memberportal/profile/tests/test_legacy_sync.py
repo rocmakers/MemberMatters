@@ -1,6 +1,7 @@
 import json
 import copy
 from datetime import date
+from io import StringIO
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -242,8 +243,6 @@ class LegacySyncMemberTests(TestCase):
                 ]
             },
         )
-
-        from io import StringIO
 
         output = StringIO()
         call_command("legacy_sync", stdout=output)
@@ -503,6 +502,92 @@ class LegacySyncMemberTests(TestCase):
         user.save(update_fields=["email", "email_is_synthetic"])
 
         self.assertFalse(user.email_is_synthetic)
+
+
+class LegacySyncNewOnlyTests(TestCase):
+    def source(self, members, **kwargs):
+        emails = {
+            row["MemberID"]: [
+                {
+                    "MemberID": row["MemberID"],
+                    "Email": f"member-{row['MemberID']}@example.com",
+                    "Primary": 1,
+                }
+            ]
+            for row in members
+        }
+        return snapshot(members, emails=emails, **kwargs)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_command_never_changes_existing_members(self, fetch_snapshot):
+        linked = create_profile("changed@example.com", 1, state="inactive")
+        unlinked = create_profile("member-2@example.com", state="inactive")
+        fetch_snapshot.return_value = self.source(
+            [member(1), member(2)],
+            fobs={1: [{"FobScanID": "111"}], 2: [{"FobScanID": "222"}]},
+        )
+        before = list(Profile.objects.order_by("pk").values())
+
+        call_command("legacy_sync", "--apply", stdout=StringIO())
+
+        after = list(Profile.objects.order_by("pk").values())
+        before[1]["legacy_member_id"] = 2
+        self.assertEqual(after, before)
+        self.assertEqual(
+            User.objects.get(pk=linked.user_id).email, "changed@example.com"
+        )
+        self.assertEqual(User.objects.count(), 2)
+        self.assertFalse(BillingGroup.objects.exists())
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_new_member_joins_group_without_changing_it(self, fetch_snapshot):
+        primary = create_profile("member-2@example.com", 2)
+        group = BillingGroup.objects.create(
+            name="Renamed", legacy_house_id=10, primary_member=primary
+        )
+        fetch_snapshot.return_value = self.source([member(1), member(2)])
+
+        reconcile_legacy_members(dry_run=False, new_only=True)
+
+        group.refresh_from_db()
+        primary.refresh_from_db()
+        self.assertEqual((group.name, group.primary_member), ("Renamed", primary))
+        self.assertIsNone(primary.billing_group)
+        self.assertEqual(Profile.objects.get(legacy_member_id=1).billing_group, group)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_new_household_is_grouped_but_mixed_one_is_held(self, fetch_snapshot):
+        existing = create_profile("member-3@example.com", 3)
+        fetch_snapshot.return_value = self.source(
+            [
+                member(1),
+                member(2),
+                member(3, house_id=20),
+                member(4, house_id=20),
+            ]
+        )
+
+        report = reconcile_legacy_members(dry_run=False, new_only=True)
+
+        group = BillingGroup.objects.get()
+        self.assertEqual(group.members.count(), 2)
+        self.assertEqual(group.primary_member.legacy_member_id, 1)
+        existing.refresh_from_db()
+        self.assertIsNone(existing.billing_group)
+        self.assertIn(
+            "household_needs_review", [issue["code"] for issue in report["issues"]]
+        )
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_household_failure_does_not_leave_new_member(self, fetch_snapshot):
+        fetch_snapshot.return_value = self.source([member(1), member(2)])
+
+        with patch.object(
+            BillingGroup.objects, "create", side_effect=ValueError
+        ), self.assertRaises(ValueError):
+            reconcile_legacy_members(dry_run=False, new_only=True)
+
+        self.assertEqual(User.objects.count(), 0)
 
 
 class LegacySyncHouseholdTests(TestCase):

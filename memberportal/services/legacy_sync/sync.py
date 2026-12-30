@@ -1,4 +1,5 @@
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, time
 
 from django.contrib.auth import get_user_model
@@ -182,6 +183,7 @@ def _reconcile_members(
     sync_members=True,
     sync_fobs=True,
     linked_profiles=None,
+    new_only=False,
 ):
     profiles = {
         profile.legacy_member_id: profile
@@ -206,6 +208,9 @@ def _reconcile_members(
         member_with_phone = dict(member)
         member_with_phone["Phone"] = _selected_phone(snapshot, member_id)
         profile = profiles.get(member_id)
+        if new_only and profile is not None:
+            report["counts"]["member_skipped_existing"] += 1
+            continue
         if sync_fobs:
             rfid, rfid_authoritative = _selected_fob(report, snapshot, member_id)
         else:
@@ -405,6 +410,103 @@ def _reconcile_members(
     return profiles
 
 
+def _legacy_group_name(house_id, member_ids, source_members, profiles):
+    eligible = [
+        (member_id, profiles[member_id])
+        for member_id in member_ids
+        if member_id in profiles
+    ]
+    active = [
+        pair for pair in eligible if source_members[pair[0]]["MembersStatus"] == 6
+    ]
+    pool = active or eligible
+    primary_member = min(pool, key=lambda pair: pair[0])[1] if pool else None
+    if primary_member:
+        last_name = primary_member.last_name.strip()
+        if last_name:
+            return f"{last_name} Household · {house_id}"
+    return f"Household · {house_id}"
+
+
+def _add_new_members_to_households(
+    report, snapshot, profiles, dry_run, linked_groups=None
+):
+    """Assign newly created members without changing any existing assignment."""
+    new_ids = {
+        change["legacy_member_id"]
+        for change in report["changes"]
+        if change["code"] == "member_created"
+    }
+    source_members = {member["MemberID"]: member for member in snapshot.members}
+    groups = {
+        group.legacy_house_id: group
+        for group in BillingGroup.objects.exclude(legacy_house_id=None)
+    }
+    groups.update(linked_groups or {})
+
+    for member_id in sorted(new_ids):
+        house_id = source_members[member_id]["HouseID"]
+        if house_id is not None and house_id not in snapshot.households:
+            _issue(report, "household_incomplete", legacy_house_id=house_id)
+
+    for house_id, member_ids in snapshot.households.items():
+        added = [member_id for member_id in member_ids if member_id in new_ids]
+        group = groups.get(house_id)
+        if not added or (group is None and len(member_ids) < 2):
+            continue
+        is_new_group = group is None
+        if is_new_group:
+            # Grouping existing members would change their records.
+            if len(added) != len(member_ids):
+                _issue(
+                    report,
+                    "household_needs_review",
+                    legacy_house_id=house_id,
+                    new_legacy_member_ids=added,
+                )
+                continue
+            _change(
+                report,
+                "household_created",
+                legacy_house_id=house_id,
+                member_count=len(added),
+            )
+            if not dry_run:
+                group = BillingGroup.objects.create(
+                    name=_legacy_group_name(
+                        house_id, member_ids, source_members, profiles
+                    ),
+                    legacy_house_id=house_id,
+                )
+        for member_id in added:
+            _change(
+                report,
+                "household_member_added",
+                legacy_member_id=member_id,
+                old_legacy_house_id=None,
+                new_legacy_house_id=house_id,
+            )
+            if not dry_run:
+                profiles[member_id].billing_group = group
+                profiles[member_id].save(update_fields=["billing_group"])
+        if is_new_group:
+            active = [
+                member_id
+                for member_id in added
+                if source_members[member_id]["MembersStatus"] == 6
+            ]
+            primary_id = min(active or added)
+            _change(
+                report,
+                "household_primary_changed",
+                legacy_house_id=house_id,
+                legacy_primary_member_id=primary_id,
+            )
+            if not dry_run:
+                group.primary_member = profiles[primary_id]
+                group.save(update_fields=["primary_member"])
+
+
 @transaction.atomic
 def _reconcile_households(report, snapshot, profiles, dry_run, linked_groups=None):
     source_members = {member["MemberID"]: member for member in snapshot.members}
@@ -458,23 +560,6 @@ def _reconcile_households(report, snapshot, profiles, dry_run, linked_groups=Non
                 profile_id=profile.pk,
             )
 
-    def legacy_group_name(house_id, member_ids):
-        eligible = [
-            (member_id, profiles[member_id])
-            for member_id in member_ids
-            if member_id in profiles
-        ]
-        active = [
-            pair for pair in eligible if source_members[pair[0]]["MembersStatus"] == 6
-        ]
-        pool = active or eligible
-        primary_member = min(pool, key=lambda pair: pair[0])[1] if pool else None
-        if primary_member:
-            last_name = primary_member.last_name.strip()
-            if last_name:
-                return f"{last_name} Household · {house_id}"
-        return f"Household · {house_id}"
-
     for house_id, member_ids in multi_households.items():
         resolved = [
             profiles[member_id] for member_id in member_ids if member_id in profiles
@@ -491,7 +576,9 @@ def _reconcile_households(report, snapshot, profiles, dry_run, linked_groups=Non
                 group = None
             else:
                 group = BillingGroup.objects.create(
-                    name=legacy_group_name(house_id, member_ids),
+                    name=_legacy_group_name(
+                        house_id, member_ids, source_members, profiles
+                    ),
                     legacy_house_id=house_id,
                 )
                 groups[house_id] = group
@@ -723,7 +810,10 @@ def reconcile_legacy_members(
     backfill_ids=False,
     only=None,
     member_id=None,
+    new_only=False,
 ):
+    if new_only and (only or member_id is not None):
+        raise LegacySyncError("--only and --member require --overwrite")
     report = _new_report(dry_run)
     snapshot = fetch_snapshot()
     decisions = {
@@ -775,26 +865,33 @@ def reconcile_legacy_members(
         )
     }
     profiles.update(linked_profiles)
-    if "members" in phases or "fobs" in phases:
-        profiles = _reconcile_members(
-            report,
-            snapshot,
-            selected,
-            candidates,
-            synthetic,
-            dry_run,
-            sync_members="members" in phases,
-            sync_fobs="fobs" in phases,
-            linked_profiles=linked_profiles,
-        )
-    if "households" in phases and not member_id:
-        _reconcile_households(
-            report,
-            snapshot,
-            profiles,
-            dry_run,
-            linked_groups=linked_groups,
-        )
+    # A new member and their household must be saved together: later runs skip them.
+    with transaction.atomic() if new_only else nullcontext():
+        if "members" in phases or "fobs" in phases:
+            profiles = _reconcile_members(
+                report,
+                snapshot,
+                selected,
+                candidates,
+                synthetic,
+                dry_run,
+                sync_members="members" in phases,
+                sync_fobs="fobs" in phases,
+                linked_profiles=linked_profiles,
+                new_only=new_only,
+            )
+        if new_only:
+            _add_new_members_to_households(
+                report, snapshot, profiles, dry_run, linked_groups=linked_groups
+            )
+        elif "households" in phases and not member_id:
+            _reconcile_households(
+                report,
+                snapshot,
+                profiles,
+                dry_run,
+                linked_groups=linked_groups,
+            )
 
     report["counts"] = dict(report["counts"])
     return report
