@@ -579,6 +579,24 @@ class LegacySyncNewOnlyTests(TestCase):
         )
 
     @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_member_without_email_waits_then_joins_household(self, fetch_snapshot):
+        source = self.source([member(1), member(2)])
+        email = source.emails.pop(2)
+        fetch_snapshot.return_value = source
+
+        report = reconcile_legacy_members(dry_run=False, new_only=True)
+
+        self.assertEqual(Profile.objects.get().legacy_member_id, 1)
+        self.assertIn(
+            "new_member_missing_email", [issue["code"] for issue in report["issues"]]
+        )
+
+        source.emails[2] = email
+        reconcile_legacy_members(dry_run=False, new_only=True)
+
+        self.assertEqual(BillingGroup.objects.get().members.count(), 2)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_household_failure_does_not_leave_new_member(self, fetch_snapshot):
         fetch_snapshot.return_value = self.source([member(1), member(2)])
 

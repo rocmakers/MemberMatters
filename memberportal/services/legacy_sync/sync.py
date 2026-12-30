@@ -211,6 +211,9 @@ def _reconcile_members(
         if new_only and profile is not None:
             report["counts"]["member_skipped_existing"] += 1
             continue
+        if new_only and not source_candidates.get(member_id):
+            _issue(report, "new_member_missing_email", legacy_member_id=member_id)
+            continue
         if sync_fobs:
             rfid, rfid_authoritative = _selected_fob(report, snapshot, member_id)
         else:
@@ -457,7 +460,10 @@ def _add_new_members_to_households(
         is_new_group = group is None
         if is_new_group:
             # Grouping existing members would change their records.
-            if len(added) != len(member_ids):
+            if any(
+                member_id in profiles and member_id not in new_ids
+                for member_id in member_ids
+            ):
                 _issue(
                     report,
                     "household_needs_review",

@@ -140,8 +140,11 @@ default it only adds members who are not yet in MemberMatters, and never changes
 an existing member's details, state, fob, or household. An unlinked account with
 a matching email only has its legacy MemberID recorded.
 
+- A new member with no email in the legacy system is skipped and reported as
+  `new_member_missing_email`. They are added by a later run once they have one.
 - A new member joins their existing legacy household group without changing its
-  primary. A group is created when everyone in the household is new.
+  primary. A group is created when no one in the household is already in
+  MemberMatters.
   `household_needs_review` means a group would have to include existing members,
   so set it up by hand. It is reported only on the run that creates the member,
   so keep the reports.
