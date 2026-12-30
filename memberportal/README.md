@@ -150,8 +150,14 @@ a matching email only has its legacy MemberID recorded.
   so keep the reports.
 - An existing account under a different email is not recognized. Check the
   `member_created` entries in the dry-run for duplicates before applying.
+- A new active member gets the doors and interlocks that all members have by
+  default. Existing members' access is not changed.
 - Later changes in the legacy system, including lapses and lost fobs, must be
   entered in MemberMatters by hand.
+
+To run it nightly, install [legacy_sync_nightly.sh](../docker/legacy_sync_nightly.sh)
+in the Docker host's crontab. It backs up the database, applies the sync, and
+keeps each dump and report for 30 days under `~/<project>-backups/nightly/`.
 
 `--overwrite` restores full reconciliation, which replaces MemberMatters values
 with legacy values. `--only` and `--member` require it. The fob reconciliation
@@ -200,7 +206,7 @@ existing fob. Missing or blank fobs do not clear existing values. Multiple
 source fobs, overlong values, and ownership conflicts are reported for review
 and leave the existing value unchanged. These checks do not prove that a
 physical fob works. The separate door-access CSV importer is not part of this
-reconciliation. No schedule is configured by this change.
+reconciliation.
 
 The separate legacy door-access CSV importer writes `fobs_multiple.csv` for
 members matched to multiple distinct fobs. It includes each candidate's

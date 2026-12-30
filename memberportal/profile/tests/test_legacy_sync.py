@@ -9,6 +9,7 @@ from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 
+from access.models import Doors
 from profile.models import BillingGroup, Profile
 from services.legacy_sync.mapping import resolve_emails, synthetic_email
 from services.legacy_sync.source import LegacySnapshot
@@ -595,6 +596,23 @@ class LegacySyncNewOnlyTests(TestCase):
         reconcile_legacy_members(dry_run=False, new_only=True)
 
         self.assertEqual(BillingGroup.objects.get().members.count(), 2)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_only_new_active_members_get_default_access(self, fetch_snapshot):
+        door = Doors.objects.create(name="Front", all_members=True)
+        Doors.objects.create(name="Office", all_members=False)
+        existing = create_profile("member-3@example.com", 3, state="active")
+        fetch_snapshot.return_value = self.source(
+            [member(1), member(2, status=7), member(3)]
+        )
+
+        reconcile_legacy_members(dry_run=False, new_only=True)
+
+        access = {
+            profile.legacy_member_id: list(profile.doors.all())
+            for profile in Profile.objects.all()
+        }
+        self.assertEqual(access, {1: [door], 2: [], existing.legacy_member_id: []})
 
     @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_household_failure_does_not_leave_new_member(self, fetch_snapshot):

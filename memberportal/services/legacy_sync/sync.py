@@ -6,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
+from access.models import Doors, Interlock
 from profile.models import BillingGroup, LegacyEmailDecision, Profile
 
 from .mapping import BLOCKING_EMAIL_ISSUES, map_profile, resolve_emails
@@ -345,6 +346,10 @@ def _reconcile_members(
                         )
                     )
                     Profile.objects.filter(pk=profile.pk).update(created=legacy_created)
+                if profile.state == "active":
+                    profile.doors.set(Doors.objects.filter(all_members=True))
+                    profile.interlocks.set(Interlock.objects.filter(all_members=True))
+                    transaction.on_commit(profile.sync_access)
             profiles[member_id] = profile
             users_by_email[final_email.lower()] = user
             if rfid:
