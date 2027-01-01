@@ -39,6 +39,9 @@ def send_single_email(
     reply_to=None,
     user: object | None = None,
 ) -> bool:
+    if "-emailexception-" in str(to_email).lower():
+        return False
+
     # TODO: move to celery
 
     template_to_use = template_name if template_name else "email_without_button.html"

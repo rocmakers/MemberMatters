@@ -492,6 +492,14 @@ class LegacySyncMemberTests(TestCase):
         self.assertFalse(user.email_notification("Subject", "Message"))
         send_single_email.assert_not_called()
 
+    @patch("services.emails.render_to_string")
+    def test_direct_email_skips_synthetic_recipient(self, render):
+        from services.emails import send_single_email
+
+        address = synthetic_email(member()).upper()
+        self.assertFalse(send_single_email(address, "Meeting", {}))
+        render.assert_not_called()
+
     def test_replacing_synthetic_email_clears_marker(self):
         user = User.objects.create_user(
             email="person-emailexception-1@rocmakers.org",
