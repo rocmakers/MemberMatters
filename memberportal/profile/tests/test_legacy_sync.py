@@ -4,6 +4,7 @@ from datetime import date
 from io import StringIO
 from unittest.mock import patch
 
+from constance.test import override_config
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.test import TestCase
@@ -11,6 +12,7 @@ from django.utils import timezone
 
 from access.models import Doors
 from profile.models import BillingGroup, Profile
+from services.emails import send_single_email
 from services.legacy_sync.mapping import resolve_emails, synthetic_email
 from services.legacy_sync.source import LegacySnapshot
 from services.legacy_sync.sync import reconcile_legacy_members
@@ -494,11 +496,29 @@ class LegacySyncMemberTests(TestCase):
 
     @patch("services.emails.render_to_string")
     def test_direct_email_skips_synthetic_recipient(self, render):
-        from services.emails import send_single_email
+        recipient = create_profile(
+            "placeholder@example.com", email_is_synthetic=True
+        ).user
+        actor = create_profile("member@example.com").user
 
-        address = synthetic_email(member()).upper()
-        self.assertFalse(send_single_email(address, "Meeting", {}))
+        for user in (None, actor):
+            with self.subTest(user=user):
+                self.assertFalse(
+                    send_single_email(recipient.email.upper(), "Meeting", {}, user=user)
+                )
         render.assert_not_called()
+
+    @override_config(MAILGUN_API_KEY="test-key", MAILGUN_DOMAIN="mg.example.com")
+    @patch("services.emails.requests.post")
+    def test_direct_email_allows_unflagged_recipient_with_synthetic_actor(self, post):
+        actor = create_profile("placeholder@example.com", email_is_synthetic=True).user
+        recipient = create_profile("team-emailexception-help@example.com").user
+        post.return_value.status_code = 200
+        post.return_value.ok = True
+
+        self.assertTrue(send_single_email(recipient.email, "Meeting", {}, user=actor))
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["data"]["to"], recipient.email)
 
     def test_replacing_synthetic_email_clears_marker(self):
         user = User.objects.create_user(
