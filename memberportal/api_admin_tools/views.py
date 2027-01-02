@@ -632,7 +632,7 @@ class MemberProfile(APIView):
         if member.profile.rfid != body.get("rfidCard"):
             rfid_changed = True
 
-        member.email = body.get("email")
+        member.set_email(body.get("email"))
         member.profile.first_name = body.get("firstName")
         member.profile.last_name = body.get("lastName")
         member.profile.rfid = body.get("rfidCard")

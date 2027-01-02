@@ -469,7 +469,7 @@ class ProfileDetail(generics.GenericAPIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        request.user.email = body.get("email")
+        request.user.set_email(body.get("email"))
         p.first_name = body.get("firstName")
         p.last_name = body.get("lastName")
         p.phone = body.get("phone")

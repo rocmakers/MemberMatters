@@ -5,8 +5,8 @@ Usage:
     python import_legacy_fobs.py input.csv --apply --output-dir fob_reports
 
 The default mode is dry-run. Use ``--apply`` to write blank profile.rfid
-values. Reports are written for updated rows, already assigned fobs, and rows
-that need manual review.
+values. Reports are written for updated rows, already assigned fobs, multiple
+fob candidates, and rows that need manual review.
 """
 
 import argparse
@@ -42,6 +42,7 @@ REPORT_FIELDS = [
     "reason",
     "potential_matches",
 ]
+MULTIPLE_FOB_FIELDS = REPORT_FIELDS + ["valid_from", "valid_until"]
 
 
 def clean(value):
@@ -123,9 +124,9 @@ def report_row(legacy, first_name, last_name, legacy_fob, profile=None, **values
     return row
 
 
-def write_report(path, rows):
+def write_report(path, rows, fields=REPORT_FIELDS):
     with open(path, "w", newline="", encoding="utf-8") as output:
-        writer = csv.DictWriter(output, fieldnames=REPORT_FIELDS)
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
 
@@ -148,96 +149,120 @@ def process(input_path, output_dir, apply_changes):
     updated = []
     already_assigned = []
     unmatched = []
+    multiple_fobs = []
 
     with open(input_path, newline="", encoding="utf-8-sig") as source:
-        for legacy in csv.DictReader(source):
-            first_name, last_name = parse_consumer_name(legacy.get("f_ConsumerName"))
-            legacy_fob = clean(legacy.get("f_CardNO"))
-            matches = profiles_by_name.get(
-                (name_key(first_name), name_key(last_name)), []
+        source_rows = list(csv.DictReader(source))
+
+    fobs_by_user = {}
+    for legacy in source_rows:
+        first_name, last_name = parse_consumer_name(legacy.get("f_ConsumerName"))
+        legacy_fob = clean(legacy.get("f_CardNO"))
+        matches = profiles_by_name.get((name_key(first_name), name_key(last_name)), [])
+        if first_name and last_name and legacy_fob and len(matches) == 1:
+            fobs_by_user.setdefault(matches[0].user_id, set()).add(legacy_fob)
+    multiple_users = {
+        user_id for user_id, fobs in fobs_by_user.items() if len(fobs) > 1
+    }
+
+    for legacy in source_rows:
+        first_name, last_name = parse_consumer_name(legacy.get("f_ConsumerName"))
+        legacy_fob = clean(legacy.get("f_CardNO"))
+        matches = profiles_by_name.get((name_key(first_name), name_key(last_name)), [])
+
+        if not first_name or not last_name or not legacy_fob:
+            unmatched.append(
+                report_row(
+                    legacy,
+                    first_name,
+                    last_name,
+                    legacy_fob,
+                    reason="invalid legacy name or fob",
+                    potential_matches=potential_matches(
+                        profiles_by_last_name, last_name
+                    ),
+                )
             )
+            continue
 
-            if not first_name or not last_name or not legacy_fob:
-                unmatched.append(
-                    report_row(
-                        legacy,
-                        first_name,
-                        last_name,
-                        legacy_fob,
-                        reason="invalid legacy name or fob",
-                        potential_matches=potential_matches(
-                            profiles_by_last_name, last_name
-                        ),
-                    )
+        if len(matches) != 1:
+            reason = (
+                "no exact name match" if not matches else "multiple exact name matches"
+            )
+            unmatched.append(
+                report_row(
+                    legacy,
+                    first_name,
+                    last_name,
+                    legacy_fob,
+                    reason=reason,
+                    potential_matches=potential_matches(
+                        profiles_by_last_name, last_name
+                    ),
                 )
-                continue
+            )
+            continue
 
-            if len(matches) != 1:
-                reason = (
-                    "no exact name match"
-                    if not matches
-                    else "multiple exact name matches"
-                )
-                unmatched.append(
-                    report_row(
-                        legacy,
-                        first_name,
-                        last_name,
-                        legacy_fob,
-                        reason=reason,
-                        potential_matches=potential_matches(
-                            profiles_by_last_name, last_name
-                        ),
-                    )
-                )
-                continue
-
-            profile = matches[0]
-            if clean(profile.rfid):
-                already_assigned.append(
-                    report_row(
-                        legacy,
-                        first_name,
-                        last_name,
-                        legacy_fob,
-                        profile,
-                        reason="profile already has fob",
-                    )
-                )
-                continue
-
-            owner = profiles_by_fob.get(legacy_fob)
-            if owner is not None and owner.user_id != profile.user_id:
-                unmatched.append(
-                    report_row(
-                        legacy,
-                        first_name,
-                        last_name,
-                        legacy_fob,
-                        profile,
-                        reason=f"legacy fob already belongs to user {owner.user_id}",
-                    )
-                )
-                continue
-
-            if apply_changes:
-                with transaction.atomic():
-                    profile.rfid = legacy_fob
-                    profile.save(update_fields=["rfid"])
-                profiles_by_fob[legacy_fob] = profile
-
-            updated.append(
+        profile = matches[0]
+        if profile.user_id in multiple_users:
+            multiple_fobs.append(
                 report_row(
                     legacy,
                     first_name,
                     last_name,
                     legacy_fob,
                     profile,
-                    db_fob=legacy_fob if apply_changes else "",
-                    fob_same="true" if apply_changes else "",
-                    reason="updated" if apply_changes else "would update",
+                    reason="multiple fobs require review",
+                    valid_from=clean(legacy.get("f_BeginYMD")),
+                    valid_until=clean(legacy.get("f_EndYMD")),
                 )
             )
+            continue
+        if clean(profile.rfid):
+            already_assigned.append(
+                report_row(
+                    legacy,
+                    first_name,
+                    last_name,
+                    legacy_fob,
+                    profile,
+                    reason="profile already has fob",
+                )
+            )
+            continue
+
+        owner = profiles_by_fob.get(legacy_fob)
+        if owner is not None and owner.user_id != profile.user_id:
+            unmatched.append(
+                report_row(
+                    legacy,
+                    first_name,
+                    last_name,
+                    legacy_fob,
+                    profile,
+                    reason=f"legacy fob already belongs to user {owner.user_id}",
+                )
+            )
+            continue
+
+        if apply_changes:
+            with transaction.atomic():
+                profile.rfid = legacy_fob
+                profile.save(update_fields=["rfid"])
+            profiles_by_fob[legacy_fob] = profile
+
+        updated.append(
+            report_row(
+                legacy,
+                first_name,
+                last_name,
+                legacy_fob,
+                profile,
+                db_fob=legacy_fob if apply_changes else "",
+                fob_same="true" if apply_changes else "",
+                reason="updated" if apply_changes else "would update",
+            )
+        )
 
     os.makedirs(output_dir, exist_ok=True)
     write_report(os.path.join(output_dir, "fobs_updated.csv"), updated)
@@ -245,7 +270,20 @@ def process(input_path, output_dir, apply_changes):
         os.path.join(output_dir, "fobs_already_assigned.csv"), already_assigned
     )
     write_report(os.path.join(output_dir, "fobs_unmatched.csv"), unmatched)
-    return len(updated), len(already_assigned), len(unmatched)
+    multiple_fobs.sort(
+        key=lambda row: (
+            row["db_last_name"].casefold(),
+            row["db_first_name"].casefold(),
+            row["user_id"],
+            row["legacy_fob"],
+        )
+    )
+    write_report(
+        os.path.join(output_dir, "fobs_multiple.csv"),
+        multiple_fobs,
+        MULTIPLE_FOB_FIELDS,
+    )
+    return len(updated), len(already_assigned), len(unmatched), len(multiple_users)
 
 
 def main(argv=None):
@@ -263,7 +301,8 @@ def main(argv=None):
     counts = process(args.input_csv, args.output_dir, args.apply)
     mode = "applied" if args.apply else "dry-run"
     print(
-        f"{mode}: updated={counts[0]} already_assigned={counts[1]} unmatched={counts[2]}"
+        f"{mode}: updated={counts[0]} already_assigned={counts[1]} "
+        f"unmatched={counts[2]} multiple_fob_members={counts[3]}"
     )
 
 

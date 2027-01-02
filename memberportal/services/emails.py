@@ -1,3 +1,4 @@
+from django.contrib.auth import get_user_model
 from django.template.loader import render_to_string
 from django.utils.html import escape
 from constance import config
@@ -39,6 +40,14 @@ def send_single_email(
     reply_to=None,
     user: object | None = None,
 ) -> bool:
+    # The user is the event log actor and may differ from the recipient.
+    if (
+        get_user_model()
+        .objects.filter(email__iexact=str(to_email).strip(), email_is_synthetic=True)
+        .exists()
+    ):
+        return False
+
     # TODO: move to celery
 
     template_to_use = template_name if template_name else "email_without_button.html"

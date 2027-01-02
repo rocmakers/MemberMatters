@@ -133,6 +133,130 @@ You can also trigger common events like `invoice.paid` using the CLI like this:
 stripe trigger invoice.paid
 ```
 
+## Legacy sync
+
+`python3 manage.py legacy_sync` is a dry-run unless `--apply` is given. By
+default it only adds members who are not yet in MemberMatters, and never changes
+an existing member's details, state, fob, or household. An unlinked account with
+a matching email only has its legacy MemberID recorded.
+
+- A new member with no email in the legacy system is skipped and reported as
+  `new_member_missing_email`. They are added by a later run once they have one.
+- A new member joins their existing legacy household group without changing its
+  primary. A group is created when no one in the household is already in
+  MemberMatters.
+  `household_needs_review` means a group would have to include existing members,
+  so set it up by hand. It is reported only on the run that creates the member,
+  so keep the reports.
+- An existing account under a different email is not recognized. Check the
+  `member_created` entries in the dry-run for duplicates before applying.
+- A new active member gets the doors and interlocks that all members have by
+  default. Existing members' access is not changed.
+- Later changes in the legacy system, including lapses and lost fobs, must be
+  entered in MemberMatters by hand.
+
+`--overwrite` restores full reconciliation, which replaces MemberMatters values
+with legacy values. `--only` and `--member` require it. The fob reconciliation
+rules below describe this mode for existing members.
+
+### Nightly sync on staging
+
+This temporary job runs only on the staging Docker host. The crontab runs a
+host copy of [legacy_sync_nightly.sh](../docker/legacy_sync_nightly.sh) daily
+at 08:00 in cron's time zone.
+
+```cron
+0 8 * * * /home/kevin/membermatters-staging-backups/legacy_sync_nightly.sh >> /home/kevin/membermatters-staging-backups/nightly.log 2>&1
+```
+
+Updating the web image does not update the host copy. To install or refresh it,
+run these commands from the repository root as the staging cron user. Set the
+log permissions before the first run because cron opens the log before the
+script starts.
+
+```sh
+umask 077
+backups="$HOME/membermatters-staging-backups"
+mkdir -p "$backups"
+touch "$backups/nightly.log"
+chmod 600 "$backups/nightly.log"
+install -m 700 docker/legacy_sync_nightly.sh "$backups/legacy_sync_nightly.sh"
+```
+
+With no arguments, the script targets `membermatters-staging`. It backs up
+PostgreSQL before applying the add-only sync. The web container runs migrations
+at startup. The nightly job leaves existing members' fobs and states unchanged.
+
+```sh
+docker exec membermatters-staging-mm-webapp-1 python manage.py legacy_sync --apply
+```
+
+Check `nightly.log` for `FAILED` or `MANUAL REVIEW REQUIRED`. The summary
+contains counts and a path to the detailed report. Approved email owners and
+their synthetic fallbacks stay in the report and do not trigger review. If only
+the summary failed, check the report before retrying. The import already ran.
+
+Each timestamped directory under `~/membermatters-staging-backups/nightly/`
+contains sensitive member data. The script creates owner-only directories and
+files for the PostgreSQL dump, `report.json` and `error.log`. Successful runs
+clean up run directories older than 30 days. This cleanup excludes `nightly.log`.
+The dumps reside on the same VM as the database and cannot protect against
+loss of that VM.
+
+At production cutover, remove the staging cron entry. Review the remaining
+reports and retire the backups after the retention period. Automatic cleanup
+stops when the cron job stops.
+
+## Legacy email collision approvals
+
+The legacy sync reports shared selected email addresses for review. A decision
+identifies the legacy member who keeps the real address and records all members
+in that collision. The other members receive synthetic addresses, subject to
+the existing rule that an existing real address is never replaced with a
+synthetic one.
+
+After setting the legacy database connection environment variables, preview a
+decision with the actual shared address and approved owner:
+
+```bash
+python3 manage.py legacy_email_approve \
+  --email shared@example.com --owner-member-id 123
+```
+
+Review the listed legacy MemberIDs. Add `--apply` only after review to save the
+decision in the MemberMatters database. The legacy database is only read.
+Repeat for each collision, then run `python3 manage.py legacy_sync --dry-run`
+and review its report. When a collision is unresolved or an approval is stale,
+the dry-run reports email issues without planning other changes, and `--apply`
+stops before writing anything, including when `--member` or `--only` is used.
+If the set of members sharing an address changes, review
+and approve the updated collision again. If the address is no longer shared,
+preview removal of the obsolete approval with:
+
+```bash
+python3 manage.py legacy_email_approve --email shared@example.com --remove
+```
+
+Add `--apply` to remove it. Reports may contain personal data; store them
+securely, preferably outside the repository. Git and Docker ignore rules cover
+the default report paths, but not every possible custom filename or location.
+
+## Legacy fob reconciliation
+
+The reconciliation reads `access_fobs` from the legacy membership
+database, not the separate legacy door-access database. One nonblank fob that
+fits the RFID field and is not assigned to another member can replace an
+existing fob only with `--overwrite`. Missing or blank fobs do not clear existing
+values. Multiple source fobs, overlong values, and ownership conflicts are reported for review
+and leave the existing value unchanged. These checks do not prove that a
+physical fob works. The separate door-access CSV importer is not part of this
+reconciliation.
+
+The separate legacy door-access CSV importer writes `fobs_multiple.csv` for
+members matched to multiple distinct fobs. It includes each candidate's
+validity dates and skips those members even with `--apply`; dates do not prove
+which fob is current. Review all reports securely before applying changes.
+
 ## Linter
 
 As explained below, this projects uses a linter (called "Black") to fix common errors, and to enforce consistent code style/standards.

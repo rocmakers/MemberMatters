@@ -86,6 +86,10 @@ celerybeat-schedule
 
 # Environments
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
 .venv
 env/
 venv/
@@ -114,6 +118,9 @@ venv.bak/
 **/*.sqlite3
 *.sqlite3.bak
 **/*.sqlite3.bak
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 \.DS_Store
 
@@ -151,4 +158,16 @@ tmp/
 errors.log*
 
 setupcomplete
-t_b_Consumer_202607232121.csv
+# Private legacy exports, sync reports, and database backups.
+t_b_Consumer*.csv
+legacy-*.csv
+legacy-schema-*.json
+legacy-sync-reports/
+fob_reports/
+fobs_updated.csv
+fobs_already_assigned.csv
+fobs_unmatched.csv
+fobs_multiple.csv
+*.dump
+*.sql.gz
+*.sql.bak
