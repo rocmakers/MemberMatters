@@ -84,6 +84,8 @@ def _backfill_identities(
     snapshot,
     selected_emails,
     dry_run,
+    *,
+    members_to_sync,
     report_unmatched=False,
 ):
     linked_profiles = {}
@@ -92,7 +94,7 @@ def _backfill_identities(
         profile.legacy_member_id: profile
         for profile in Profile.objects.exclude(legacy_member_id=None)
     }
-    for member in snapshot.members:
+    for member in members_to_sync:
         member_id = member["MemberID"]
         if member_id in profiles_by_legacy_id:
             report["counts"]["already_linked_members"] += 1
@@ -181,6 +183,8 @@ def _reconcile_members(
     source_candidates,
     synthetic_member_ids,
     dry_run,
+    *,
+    members_to_sync,
     sync_members=True,
     sync_fobs=True,
     linked_profiles=None,
@@ -202,7 +206,7 @@ def _reconcile_members(
         for profile in Profile.objects.exclude(rfid=None).exclude(rfid="")
     }
 
-    for member in snapshot.members:
+    for member in members_to_sync:
         member_id = member["MemberID"]
         selected_email = selected_emails[member_id]
         source_synthetic = member_id in synthetic_member_ids
@@ -852,11 +856,12 @@ def reconcile_legacy_members(
         report["counts"] = dict(report["counts"])
         return report
 
+    members_to_sync = snapshot.members
     if member_id is not None:
-        snapshot.members[:] = [
+        members_to_sync = [
             member for member in snapshot.members if member["MemberID"] == member_id
         ]
-        if not snapshot.members:
+        if not members_to_sync:
             raise LegacySyncError(f"Legacy MemberID {member_id} was not found")
 
     linked_profiles, linked_groups = _backfill_identities(
@@ -864,6 +869,7 @@ def reconcile_legacy_members(
         snapshot,
         selected,
         dry_run,
+        members_to_sync=members_to_sync,
         report_unmatched=backfill_ids,
     )
     if backfill_ids:
@@ -888,6 +894,7 @@ def reconcile_legacy_members(
                 candidates,
                 synthetic,
                 dry_run,
+                members_to_sync=members_to_sync,
                 sync_members="members" in phases,
                 sync_fobs="fobs" in phases,
                 linked_profiles=linked_profiles,

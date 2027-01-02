@@ -185,6 +185,45 @@ class LegacySyncMemberTests(TestCase):
         self.assertEqual(report["counts"]["member_created"], 1)
 
     @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_member_filter_uses_full_source_for_missing_members(self, fetch_snapshot):
+        selected = create_profile("one@example.com", 1)
+        other = create_profile("two@example.com", 2)
+        create_profile("missing@example.com", 3)
+        unlinked = create_profile("four@example.com")
+        source = fetch_snapshot.return_value = snapshot(
+            [member(1), member(2), member(4)],
+            emails={
+                1: [{"Email": selected.user.email}],
+                2: [{"Email": other.user.email}],
+                4: [{"Email": unlinked.user.email}],
+            },
+        )
+
+        for mode in ("--dry-run", "--apply"):
+            with self.subTest(mode=mode):
+                output = StringIO()
+                call_command(
+                    "legacy_sync", "--overwrite", "--member", "1", mode, stdout=output
+                )
+                report = json.loads(output.getvalue())
+                self.assertEqual(
+                    [
+                        issue["legacy_member_id"]
+                        for issue in report["issues"]
+                        if issue["code"] == "missing_from_source"
+                    ],
+                    [3],
+                )
+                self.assertEqual([row["MemberID"] for row in source.members], [1, 2, 4])
+
+        selected.refresh_from_db()
+        other.refresh_from_db()
+        unlinked.refresh_from_db()
+        self.assertEqual(selected.first_name, "Test")
+        self.assertEqual(other.first_name, "Existing")
+        self.assertIsNone(unlinked.legacy_member_id)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_dry_run_simulates_existing_identity_link(self, fetch_snapshot):
         profile = create_profile("member@example.com")
         fetch_snapshot.return_value = snapshot(
