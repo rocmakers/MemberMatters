@@ -388,24 +388,63 @@ class LegacySyncMemberTests(TestCase):
                             any(i["code"] == issue_code for i in report["issues"])
                         )
 
+    @patch("access.models.Doors.sync")
     @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_valid_intermediary_fob_replaces_existing_and_repeats_safely(
-        self, fetch_snapshot
+        self, fetch_snapshot, sync_door
     ):
         profile = create_profile(
-            "member@example.com", legacy_member_id=1, rfid="old-card"
+            "member@example.com", legacy_member_id=1, state="active", rfid="old-card"
         )
+        profile.doors.add(Doors.objects.create(name="Front"))
         fetch_snapshot.return_value = snapshot(
             [member()],
             emails={1: [{"Email": "member@example.com", "Primary": 1}]},
             fobs={1: [{"FobScanID": " new-card "}]},
         )
 
-        reconcile_legacy_members(dry_run=False, only=["fobs"])
+        with self.captureOnCommitCallbacks(execute=True):
+            reconcile_legacy_members(dry_run=False, only=["fobs"])
+            sync_door.assert_not_called()
+        sync_door.assert_called_once()
         profile.refresh_from_db()
         self.assertEqual(profile.rfid, "new-card")
-        report = reconcile_legacy_members(dry_run=False, only=["fobs"])
+        with self.captureOnCommitCallbacks(execute=True):
+            report = reconcile_legacy_members(dry_run=False, only=["fobs"])
         self.assertEqual(report["counts"].get("member_updated", 0), 0)
+        sync_door.assert_called_once()
+
+    @patch("access.models.Doors.sync")
+    @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_membership_overwrite_syncs_door_only_when_access_changes(
+        self, fetch_snapshot, sync_door
+    ):
+        profile = create_profile("member@example.com", 1, state="active", rfid="card")
+        profile.doors.add(Doors.objects.create(name="Front"))
+        source = fetch_snapshot.return_value = snapshot(
+            [member(status=7)],
+            emails={1: [{"Email": "member@example.com", "Primary": 1}]},
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            reconcile_legacy_members(dry_run=True)
+            reconcile_legacy_members(dry_run=False, new_only=True)
+        sync_door.assert_not_called()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            reconcile_legacy_members(dry_run=False, only=["members"])
+            sync_door.assert_not_called()
+        sync_door.assert_called_once()
+        profile.refresh_from_db()
+        self.assertEqual(profile.state, "inactive")
+        self.assertEqual(profile.rfid, "card")
+
+        source.members[0]["FirstName"] = "Updated"
+        with self.captureOnCommitCallbacks(execute=True):
+            reconcile_legacy_members(dry_run=False, only=["members"])
+        profile.refresh_from_db()
+        self.assertEqual(profile.first_name, "Updated")
+        sync_door.assert_called_once()
 
     @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_fob_owned_by_another_member_is_not_reassigned(self, fetch_snapshot):

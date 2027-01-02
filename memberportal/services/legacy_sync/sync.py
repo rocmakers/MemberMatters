@@ -398,6 +398,8 @@ def _reconcile_members(
                         for field, value in profile_updates.items():
                             setattr(profile, field, value)
                         profile.save(update_fields=list(profile_updates))
+                        if "rfid" in profile_updates or "state" in profile_updates:
+                            transaction.on_commit(profile.sync_access)
 
         else:
             report["counts"]["member_unchanged"] += 1
