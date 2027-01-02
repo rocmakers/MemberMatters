@@ -201,10 +201,9 @@ def _reconcile_members(
         user.email.lower(): user
         for user in User.objects.exclude(email="").select_related("profile")
     }
-    rfid_owners = {
-        profile.rfid: profile
-        for profile in Profile.objects.exclude(rfid=None).exclude(rfid="")
-    }
+    rfid_owner_ids = dict(
+        Profile.objects.exclude(rfid=None).exclude(rfid="").values_list("rfid", "pk")
+    )
 
     for member in members_to_sync:
         member_id = member["MemberID"]
@@ -282,24 +281,15 @@ def _reconcile_members(
             final_synthetic = source_synthetic
             email_changed = False
 
-        rfid_owner = rfid_owners.get(rfid) if rfid else None
-        if rfid_owner and profile and rfid_owner.pk != profile.pk:
+        if rfid in rfid_owner_ids and (
+            profile is None or rfid_owner_ids[rfid] != profile.pk
+        ):
             _issue(
                 report,
                 "rfid_owned_by_other_member",
                 legacy_member_id=member_id,
                 rfid=rfid,
-                owner_profile_id=rfid_owner.pk,
-            )
-            rfid = getattr(profile, "rfid", None)
-            rfid_authoritative = False
-        elif rfid_owner and profile is None:
-            _issue(
-                report,
-                "rfid_owned_by_other_member",
-                legacy_member_id=member_id,
-                rfid=rfid,
-                owner_profile_id=rfid_owner.pk,
+                owner_profile_id=rfid_owner_ids[rfid],
             )
             rfid = getattr(profile, "rfid", None)
             rfid_authoritative = False
@@ -320,6 +310,9 @@ def _reconcile_members(
                 synthetic_email=final_synthetic,
             )
             if dry_run:
+                if rfid:
+                    # Reserve the fob even though the planned profile has no PK yet.
+                    rfid_owner_ids[rfid] = None
                 continue
             with transaction.atomic():
                 user = User.objects.create_user(
@@ -357,7 +350,7 @@ def _reconcile_members(
             profiles[member_id] = profile
             users_by_email[final_email.lower()] = user
             if rfid:
-                rfid_owners[rfid] = profile
+                rfid_owner_ids[rfid] = profile.pk
             continue
 
         user_updates = {}
@@ -410,7 +403,7 @@ def _reconcile_members(
 
         profiles[member_id] = profile
         if rfid:
-            rfid_owners[rfid] = profile
+            rfid_owner_ids[rfid] = profile.pk
 
     source_member_ids = {member["MemberID"] for member in snapshot.members}
     for profile in Profile.objects.exclude(legacy_member_id=None):

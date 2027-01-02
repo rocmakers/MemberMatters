@@ -626,6 +626,29 @@ class LegacySyncNewOnlyTests(TestCase):
         return snapshot(members, emails=emails, **kwargs)
 
     @patch("services.legacy_sync.sync.fetch_snapshot")
+    def test_dry_run_predicts_duplicate_fob_among_new_members(self, fetch_snapshot):
+        fetch_snapshot.return_value = self.source(
+            [member(1), member(2)],
+            fobs={1: [{"FobScanID": " shared "}], 2: [{"FobScanID": "shared"}]},
+        )
+
+        preview = reconcile_legacy_members(dry_run=True, new_only=True)
+        self.assertFalse(Profile.objects.exists())
+        applied = reconcile_legacy_members(dry_run=False, new_only=True)
+
+        for report in (preview, applied):
+            conflicts = [
+                issue
+                for issue in report["issues"]
+                if issue["code"] == "rfid_owned_by_other_member"
+            ]
+            self.assertEqual(len(conflicts), 1)
+            self.assertEqual(conflicts[0]["legacy_member_id"], 2)
+            self.assertEqual(conflicts[0]["rfid"], "shared")
+        self.assertEqual(Profile.objects.get(legacy_member_id=1).rfid, "shared")
+        self.assertIsNone(Profile.objects.get(legacy_member_id=2).rfid)
+
+    @patch("services.legacy_sync.sync.fetch_snapshot")
     def test_command_never_changes_existing_members(self, fetch_snapshot):
         linked = create_profile("changed@example.com", 1, state="inactive")
         unlinked = create_profile("member-2@example.com", state="inactive")
