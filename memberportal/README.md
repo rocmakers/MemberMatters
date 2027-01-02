@@ -155,13 +155,57 @@ a matching email only has its legacy MemberID recorded.
 - Later changes in the legacy system, including lapses and lost fobs, must be
   entered in MemberMatters by hand.
 
-To run it nightly, install [legacy_sync_nightly.sh](../docker/legacy_sync_nightly.sh)
-in the Docker host's crontab. It backs up the database, applies the sync, and
-keeps each dump and report for 30 days under `~/<project>-backups/nightly/`.
-
 `--overwrite` restores full reconciliation, which replaces MemberMatters values
 with legacy values. `--only` and `--member` require it. The fob reconciliation
 rules below describe this mode for existing members.
+
+### Nightly sync on staging
+
+This temporary job runs only on the staging Docker host. The crontab runs a
+host copy of [legacy_sync_nightly.sh](../docker/legacy_sync_nightly.sh) daily
+at 08:00 in cron's time zone.
+
+```cron
+0 8 * * * /home/kevin/membermatters-staging-backups/legacy_sync_nightly.sh >> /home/kevin/membermatters-staging-backups/nightly.log 2>&1
+```
+
+Updating the web image does not update the host copy. To install or refresh it,
+run these commands from the repository root as the staging cron user. Set the
+log permissions before the first run because cron opens the log before the
+script starts.
+
+```sh
+umask 077
+backups="$HOME/membermatters-staging-backups"
+mkdir -p "$backups"
+touch "$backups/nightly.log"
+chmod 600 "$backups/nightly.log"
+install -m 700 docker/legacy_sync_nightly.sh "$backups/legacy_sync_nightly.sh"
+```
+
+With no arguments, the script targets `membermatters-staging`. It backs up
+PostgreSQL before applying the add-only sync. The web container runs migrations
+at startup. The nightly job leaves existing members' fobs and states unchanged.
+
+```sh
+docker exec membermatters-staging-mm-webapp-1 python manage.py legacy_sync --apply
+```
+
+Check `nightly.log` for `FAILED` or `MANUAL REVIEW REQUIRED`. The summary
+contains counts and a path to the detailed report. Approved email owners and
+their synthetic fallbacks stay in the report and do not trigger review. If only
+the summary failed, check the report before retrying. The import already ran.
+
+Each timestamped directory under `~/membermatters-staging-backups/nightly/`
+contains sensitive member data. The script creates owner-only directories and
+files for the PostgreSQL dump, `report.json` and `error.log`. Successful runs
+clean up run directories older than 30 days. This cleanup excludes `nightly.log`.
+The dumps reside on the same VM as the database and cannot protect against
+loss of that VM.
+
+At production cutover, remove the staging cron entry. Review the remaining
+reports and retire the backups after the retention period. Automatic cleanup
+stops when the cron job stops.
 
 ## Legacy email collision approvals
 
@@ -199,11 +243,11 @@ the default report paths, but not every possible custom filename or location.
 
 ## Legacy fob reconciliation
 
-The scheduled reconciliation reads `access_fobs` from the legacy membership
+The reconciliation reads `access_fobs` from the legacy membership
 database, not the separate legacy door-access database. One nonblank fob that
 fits the RFID field and is not assigned to another member can replace an
-existing fob. Missing or blank fobs do not clear existing values. Multiple
-source fobs, overlong values, and ownership conflicts are reported for review
+existing fob only with `--overwrite`. Missing or blank fobs do not clear existing
+values. Multiple source fobs, overlong values, and ownership conflicts are reported for review
 and leave the existing value unchanged. These checks do not prove that a
 physical fob works. The separate door-access CSV importer is not part of this
 reconciliation.
